@@ -34,11 +34,19 @@ export function run(cmd, args, { input, ...opts } = {}) {
 // core.fsmonitor can name a program to run, so it is switched off.
 // Inherited GIT_* variables can point git at another repository, so they go.
 const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
-function gitRun(input, dir, args) {
-  return run('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'credential.interactive=false', '-C', dir, ...args], {
+// A project's own settings can name programs for git to run. Such a project is
+// not touched at all. Global settings belong to the user and are trusted.
+const RUNS_PROGRAMS = /^(core\.(sshcommand|gitproxy|askpass|alternaterefscommand)|credential\..*|filter\..*|protocol\..*|diff\.(external|.*\.(command|textconv))|remote\..*\.(uploadpack|receivepack|vcs)|gpg\..*program)$/i;
+async function gitRun(input, dir, args) {
+  const env = { ...CLEAN_ENV, GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+  const conf = await run('git', ['-C', dir, 'config', '--list', '--includes', '--show-scope', '--name-only', '-z'], { env });
+  const f = conf.out.split('\0');
+  const unsafe = f.some((k, i) => i % 2 === 1 && ['local', 'worktree'].includes(f[i - 1]) && RUNS_PROGRAMS.test(k));
+  if (!conf.ok || unsafe) return { ok: false, out: '', err: '', code: 1, killed: false, unsafe };
+  return run('git', ['--no-optional-locks', '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.ext.allow=never', '-c', 'log.showSignature=false', '-c', 'core.fsmonitor=false', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'credential.interactive=false', '-C', dir, ...args], {
     input,
     timeout: args[0] === 'ls-remote' ? 20000 : 60000,
-    env: { ...CLEAN_ENV, GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
+    env,
   });
 }
 export const git = (dir, ...args) => gitRun('', dir, args);
@@ -56,7 +64,7 @@ export const inside = (child, parent) => {
 // Allocated bytes, each inode once. Never follows links or leaves the volume.
 // APFS clones cannot be seen from Node, so the result is an upper bound.
 export function measure(root, { skip } = {}) {
-  const r = { bytes: 0, sharedBytes: 0, files: 0, newest: 0, unreadable: 0 };
+  const r = { bytes: 0, sharedBytes: 0, files: 0, newest: 0, unreadable: 0, otherDisk: 0 };
   let top;
   try { top = fs.lstatSync(root); } catch { r.unreadable++; return r; }
   const linked = new Map();
@@ -83,7 +91,7 @@ export function measure(root, { skip } = {}) {
         if (skip?.(p, n)) continue;
         let st;
         try { st = fs.lstatSync(p); } catch { r.unreadable++; continue; }
-        if (st.dev !== top.dev) continue;
+        if (st.dev !== top.dev) { r.otherDisk++; r.unreadable++; continue; }
         add(st);
         if (st.isDirectory()) stack.push(p);
       }
@@ -177,14 +185,15 @@ export async function judgeWorktree(wt, { open, server, idleHours = 24, now = Da
     Object.assign(res, pick(measure(dir)), { verdict: 'keep' });
     return res;
   }
-  const [status, ignored, flags, gitDir, reflog, privateRefs, tracked] = await Promise.all([
-    git(dir, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'),
+  const [status, ignored, flags, gitDir, reflog, privateRefs, tracked, staged] = await Promise.all([
+    git(dir, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=all'),
     git(dir, 'ls-files', '-o', '-i', '--exclude-standard', '--directory', '-z'),
     git(dir, 'ls-files', '-v', '-z'),
     git(dir, 'rev-parse', '--absolute-git-dir'),
     git(dir, 'log', '-g', '--format=%H', 'HEAD'),
     git(dir, 'for-each-ref', '--format=%(refname)', 'refs/worktree'),
     git(dir, 'ls-files', '-z'),
+    git(dir, 'ls-files', '-s', '-z'),
   ]);
 
   if (!status.ok) keep.push('o git não conseguiu ler o estado');
@@ -196,7 +205,8 @@ export async function judgeWorktree(wt, { open, server, idleHours = 24, now = Da
     if (odd.length) keep.push(`arquivos fora do git que podem ser únicos: ${odd.slice(0, 5).join(', ')}${odd.length > 5 ? ` e mais ${odd.length - 5}` : ''}`);
   }
   if (!flags.ok || splitZ(flags.out).some((l) => /^[a-zS] /.test(l))) keep.push('há arquivos cujas alterações o git esconde');
-  if (exists(path.join(dir, '.gitmodules'))) keep.push('tem submódulos');
+  // git status is told to skip submodules: each has settings of its own.
+  if (!staged.ok || splitZ(staged.out).some((l) => l.startsWith('160000 ')) || exists(path.join(dir, '.gitmodules'))) keep.push('tem submódulos');
 
   // A filter (Git LFS, nbstripout) can hide content from git status.
   const attrs = tracked.ok ? await git.withInput(tracked.out, dir, 'check-attr', '-z', '--stdin', 'filter') : tracked;
@@ -286,8 +296,8 @@ export async function projectFolders(heavy, open) {
   return items.filter(Boolean).map(({ p, repo }) => {
     const isNode = path.basename(p) === 'node_modules';
     let odd = false; // a repository or secret inside means it is not only cache
-    const m = pick(measure(p, { skip: (_, n) => { if (n === '.git' || (!isNode && SECRET.test(n))) odd = true; return false; } }));
-    return odd ? null : { kind: 'project', path: p, repo, usage: usage(repo, open), ...m };
+    const full = measure(p, { skip: (_, n) => { if (n === '.git' || (!isNode && SECRET.test(n))) odd = true; return false; } }), m = pick(full);
+    return odd || full.otherDisk ? null : { kind: 'project', path: p, repo, usage: usage(repo, open), ...m };
   }).filter(Boolean);
 }
 
@@ -403,9 +413,9 @@ export async function scan({ roots, idleHours = 24, machine = true, trustLocalRe
   const found = discover(roots);
   const lists = await Promise.all(found.repos.map((r) => git(r, 'worktree', 'list', '--porcelain', '-z')));
   const servers = await Promise.all(lists.map((l, i) => (l.ok && parseWorktrees(l.out).length > 1 ? serverState(found.repos[i], { trustLocalRemote }) : null)));
-  const seen = new Set(), wts = [], failed = [];
+  const seen = new Set(), wts = [], failed = [], unsafe = [];
   lists.forEach((l, i) => {
-    if (!l.ok) { failed.push(found.repos[i]); return; }
+    if (!l.ok) { (l.unsafe ? unsafe : failed).push(found.repos[i]); return; }
     for (const w of parseWorktrees(l.out).slice(1)) { const k = fold(real(w.path)); if (!seen.has(k)) { seen.add(k); wts.push({ ...w, server: servers[i], repo: real(parseWorktrees(l.out)[0].path) }); } }
   });
   const worktrees = await Promise.all(wts.map((w) => judgeWorktree(w, { open, server: w.server, idleHours })));
@@ -417,7 +427,7 @@ export async function scan({ roots, idleHours = 24, machine = true, trustLocalRe
   const own = (c) => ({ ...c, app: c.tool === 'Claude Code' && info.app.has(c.id) });
   return {
     version: 1, createdAt: new Date().toISOString(), platform: process.platform, roots, repos: found.repos.length,
-    unreadable: found.unreadable, failedRepos: failed,
+    unreadable: found.unreadable, failedRepos: failed, unsafeRepos: unsafe,
     worktrees: worktrees.sort(bySize), projects: projects.filter((x) => x.bytes > 1e6).sort(bySize),
     caches: machine ? named(cacheList(), 'cache') : [], apps: machine ? named(appData(), 'app') : [],
     conversations: machine ? [...claudeConversations(path.join(HOME, '.claude/projects')), ...codexConversations(path.join(HOME, '.codex/sessions'))].map(own).sort(bySize) : [],
@@ -426,9 +436,12 @@ export async function scan({ roots, idleHours = 24, machine = true, trustLocalRe
 
 export const size = (b = 0) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 5e5 ? `${Math.round(b / 1e6)} MB` : `${Math.ceil(b / 1e3)} KB`).replace('.', ',');
 const sum = (l) => l.reduce((t, x) => t + (x.bytes ?? 0), 0);
-export const short = (p) => (inside(p, HOME) ? '~' + p.slice(HOME.length) : p);
+// Names come from disk and are read by an agent, so they never break a line.
+export const clean1 = (s) => String(s).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '?');
+export const short = (p) => clean1(inside(p, HOME) ? '~' + p.slice(HOME.length) : p);
+export const unsafeNote = (l) => `ATENÇÃO: a configuração do git em ${l.map(short).join(', ')} pode executar programas. Não mexi nesses projetos. Se você não reconhece a origem deles, não rode o git lá.`;
 const age = (t) => (t ? `${Math.max(0, Math.floor((Date.now() - t) / 864e5))} d` : '?');
-const cell = (s) => String(s).replace(/[\r\n|`]/g, ' ');
+const cell = (s) => clean1(s).replace(/[|`]/g, ' ');
 
 export function render(r, top = 10) {
   const o = ['# Varredura de resíduos de agentes', '', `Só leitura: nada foi apagado. ${r.repos} repositórios em ${r.roots.map(short).join(', ')}. Tamanhos são o máximo que pode ser liberado.`, ''];
@@ -449,6 +462,7 @@ export function render(r, top = 10) {
   const blind = r.unreadable.length + [...r.worktrees, ...r.projects, ...r.caches, ...r.apps].reduce((t, x) => t + (x.unreadable ?? 0), 0);
   if (blind) o.push(`Não deu para ler ${blind} pasta(s) ou arquivo(s), então o total pode ser maior.`, '');
   if (r.failedRepos.length) o.push(`O git falhou em: ${r.failedRepos.map(short).join(', ')}.`, '');
+  if (r.unsafeRepos.length) o.push(unsafeNote(r.unsafeRepos), '');
   return o.join('\n');
 }
 

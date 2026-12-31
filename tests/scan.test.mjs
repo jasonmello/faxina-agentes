@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { claudeConversations, measure, render, scan, sessionInfo } from '../scripts/scan.mjs';
+import { claudeConversations, measure, git, render, scan, sessionInfo } from '../scripts/scan.mjs';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'faxina-test-'));
 after(() => fs.rmSync(TMP, { recursive: true, force: true })); // only this test's own folder
@@ -88,7 +88,8 @@ describe('worktrees', { concurrency: 6 }, () => {
   test('content hidden by a clean filter', async () => {
     const c = setup(); put(path.join(c.repo, '.git/info/attributes'), '*.ipynb filter=strip\n'); g(c.repo, 'config', 'filter.strip.clean', 'sed /OUT/d');
     put(path.join(c.repo, 'n.ipynb'), 'code\n'); g(c.repo, 'add', '.'); g(c.repo, 'commit', '-qm', 'n'); g(c.repo, 'push', '-q'); g(c.wt, 'merge', '-q', 'main');
-    put(path.join(c.wt, 'n.ipynb'), 'code\nOUT: hours\n'); g(c.wt, 'add', '.'); await keeps(c, /filtros/);
+    put(path.join(c.wt, 'n.ipynb'), 'code\nOUT: hours\n'); g(c.wt, 'add', '.');
+    g(c.repo, 'config', '--remove-section', 'filter.strip'); await keeps(c, /filtros/); // as with a filter set for the whole computer
   });
   test('commit that differs only in whitespace', async () => {
     const c = setup(); put(path.join(c.wt, 'p.py'), 'if a:\n    b()\n'); g(c.wt, 'add', '.'); g(c.wt, 'commit', '-qm', 'p');
@@ -146,6 +147,39 @@ test('project folders: tracked or unignored ones are not offered', async () => {
   const r = await scan({ roots: [c.root], machine: false });
   assert.deepEqual(r.projects.map((p) => path.basename(p.path)), ['node_modules']);
 });
+test('a project whose git settings run programs is left alone', { skip: process.platform === 'win32' }, async () => {
+  const cases = {
+    ext: (c, m) => { g(c.repo, 'config', 'protocol.ext.allow', 'always'); g(c.repo, 'remote', 'set-url', 'origin', `ext::sh -c touch% ${m}`); },
+    ssh: (c, m) => { g(c.repo, 'config', 'core.sshCommand', `touch ${m}; false`); g(c.repo, 'remote', 'set-url', 'origin', 'git@example.invalid:x/y.git'); },
+    filter: (c, m) => { put(path.join(c.repo, '.git/info/attributes'), '*.txt filter=x\n'); g(c.repo, 'config', 'filter.x.clean', `touch ${m}; cat`); put(path.join(c.wt, 'a.txt'), 'b\n'); },
+    included: (c, m) => { put(path.join(c.repo, '.git/more'), `[core]\n\tsshCommand = touch ${m}; false\n`); g(c.repo, 'config', 'include.path', 'more'); g(c.repo, 'remote', 'set-url', 'origin', 'git@example.invalid:x/y.git'); },
+  };
+  for (const [name, arm] of Object.entries(cases)) {
+    const c = setup(), m = path.join(c.root, 'ran'); arm(c, m);
+    const r = await scan({ roots: [c.repo], machine: false, trustLocalRemote: true });
+    assert.ok(!fs.existsSync(m), `${name} ran a program`); assert.equal(r.unsafeRepos.length, 1, name); assert.deepEqual([r.worktrees, r.projects], [[], []]); assert.match(render(r), /pode executar programas/);
+  }
+});
+test('settings of a submodule are never obeyed', { skip: process.platform === 'win32' }, async () => {
+  const c = setup(), sub = path.join(c.wt, 'sub'), m = path.join(c.root, 'ran');
+  fs.mkdirSync(sub); g(sub, 'init', '-q'); put(path.join(sub, 'a.txt'), 'a\n'); g(sub, 'add', '.'); g(sub, 'commit', '-qm', 's'); g(c.wt, 'add', 'sub');
+  put(path.join(sub, '.git/info/attributes'), '*.txt filter=x\n'); g(sub, 'config', 'filter.x.clean', `touch ${m}; cat`); put(path.join(sub, 'a.txt'), 'b\n');
+  await keeps(c, /submódulos/); assert.ok(!fs.existsSync(m));
+});
+test('hooks of the project never run', { skip: process.platform === 'win32' }, async () => {
+  const c = setup(), m = path.join(c.root, 'ran'), h = path.join(c.repo, '.git/hooks/reference-transaction'); put(h, `#!/bin/sh\ntouch "${m}"\n`); fs.chmodSync(h, 0o755);
+  assert.ok((await git(c.repo, 'update-ref', 'refs/x/y', 'HEAD')).ok); assert.ok(!fs.existsSync(m));
+});
+test('a folder name cannot add a line to the report', { skip: process.platform === 'win32' }, async () => {
+  const d = path.join(TMP, 'names'); fs.mkdirSync(path.join(d, 'x\nFAKE LINE/.git'), { recursive: true });
+  const text = render(await scan({ roots: [d], machine: false })); assert.match(text, /x\?FAKE LINE/); assert.doesNotMatch(text, /^FAKE/m);
+});
+test('another disk mounted inside a project folder', { skip: !process.env.FAXINA_REAL_TRASH }, async () => {
+  const c = setup(), at = path.join(c.repo, 'node_modules/disk'), img = path.join(c.root, 'd.dmg'); put(path.join(c.repo, '.git/info/exclude'), 'node_modules\n'); put(path.join(c.repo, 'node_modules/m'), Buffer.alloc(2e6, 1)); fs.mkdirSync(at);
+  assert.equal((await scan({ roots: [c.repo], machine: false })).projects.length, 1);
+  execFileSync('hdiutil', ['create', '-quiet', '-size', '2m', '-fs', 'HFS+', '-volname', 'faxina-test', img]); execFileSync('hdiutil', ['attach', '-quiet', '-nobrowse', '-mountpoint', at, img]);
+  try { assert.deepEqual((await scan({ roots: [c.repo], machine: false })).projects, []); } finally { execFileSync('hdiutil', ['detach', '-quiet', '-force', at]); }
+});
 test('inherited GIT_* variables are dropped', () => {
   const c = setup(); put(path.join(c.wt, 'new.txt'));
   const code = `import(${JSON.stringify(new URL('../scripts/scan.mjs', import.meta.url).href)}).then(async (m) => process.stdout.write((await m.git(${JSON.stringify(c.wt)}, 'status', '--porcelain')).out))`;
@@ -173,5 +207,5 @@ test('scanner source has no deleting or moving call', () => {
 });
 test('names cannot break the report table', async () => {
   const r = await scan({ roots: [], machine: false });
-  r.caches = [{ name: 'a|b\nc', bytes: 1, how: 'x' }]; assert.match(render(r), /\| a b c \|/);
+  r.caches = [{ name: 'a|b\nc', bytes: 1, how: 'x' }]; assert.match(render(r), /\| a b\?c \|/);
 });
