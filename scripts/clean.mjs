@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaultRoots, projectName, requirements, SECRET, sessionInfo, exists, fold, git, inside, judgeWorktree, measure, openPaths, parseWorktrees, projectFolders, real, run, scan, serverState, short, size, usage } from './scan.mjs';
+import { clean1, unsafeNote, defaultRoots, projectName, requirements, SECRET, sessionInfo, exists, fold, git, inside, judgeWorktree, measure, openPaths, parseWorktrees, projectFolders, real, run, scan, serverState, short, size, usage } from './scan.mjs';
 
 const HOME = real(os.homedir());
 const TTL = 15 * 60e3;
@@ -133,7 +133,6 @@ export async function makePlan({ roots, stateDir = STATE, ...opts }) {
 const HOW = { worktree: 'vai para a Lixeira', trash: 'vai para a Lixeira', conversation: 'vai para a Lixeira. Sem ela não dá para retomar a conversa; cópias de arquivos editados e o histórico de comandos continuam no Mac', delete: 'APAGA DE VEZ; volta quando você reinstalar ou recompilar o projeto', command: 'APAGA DE VEZ, pelo comando da ferramenta' };
 const how = (i) => (i.mode === 'command' && TOOLS[i.name]?.prune ? `${HOW.command}. Tira só o que não está em uso, então pode liberar bem menos` : HOW[i.mode]);
 const label = (i) => (i.mode === 'conversation' ? `Conversa ${path.basename(i.path, '.jsonl')} de ${projectName(path.basename(path.dirname(i.path)))}, parada há ${Math.floor((Date.now() - i.newest) / 864e5)} dia(s)` : i.mode === 'command' ? `Cache: ${i.name}` : short(i.path));
-const clean1 = (s) => String(s).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '?');
 
 export async function dialog(text, button, seconds = 120, bin = '/usr/bin/osascript') {
   const script = 'on run argv\nset r to display dialog (item 1 of argv) with title "Faxina de agentes" buttons {"Cancelar", item 2 of argv} default button "Cancelar" cancel button "Cancelar" with icon caution giving up after ((item 3 of argv) as integer)\nif gave up of r then return "timeout"\nreturn button returned of r\nend run';
@@ -375,7 +374,7 @@ export async function settle(id, { stateDir = STATE, confirm = (t) => dialog(t, 
 }
 
 const STATES = { trashed: 'na Lixeira', deleted: 'apagado', kept: 'ficou', partial: 'INCOMPLETO', restored: 'devolvido', settled: 'branch liberada', moving: 'INTERROMPIDO', deleting: 'INTERROMPIDO' };
-const line = (e) => `- ${short(e.path)}: ${STATES[e.state]}${e.error ? ` (${e.error})` : ''}`;
+const line = (e) => `- ${short(e.path)}: ${STATES[e.state]}${e.error ? ` (${clean1(e.error)})` : ''}`;
 const HELP = `Uso:
   node clean.mjs plan [--root PASTA]... [--all]
   node clean.mjs apply PLANO ID...
@@ -405,6 +404,7 @@ async function main([cmd, ...a]) {
     if (app.length) console.log(`Conversas do app do Claude: ${app.length}, ${tot(app)}. Apague as sessões pelo próprio app.`);
     if (codex.length) console.log(`Conversas do Codex: ${codex.length}, ${tot(codex)}. Use o comando codex delete.`);
     if (report.failedRepos.length) console.log(`ATENÇÃO: o git falhou em ${report.failedRepos.map((x) => clean1(short(x))).join(', ')}. Esses projetos não foram conferidos.`);
+    if (report.unsafeRepos.length) console.log(unsafeNote(report.unsafeRepos));
     if (report.unreadable.length) console.log(`ATENÇÃO: não deu para ler ${report.unreadable.length} pasta(s). Pode haver mais.`);
     const kept = report.worktrees.filter((w) => w.verdict === 'keep');
     if (kept.length) console.log(`Worktrees que ficam:\n${kept.map((w) => `  ${clean1(short(w.path))}: ${clean1(w.keep.join('; '))}`).join('\n')}`);
