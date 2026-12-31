@@ -9,6 +9,16 @@ Only remove what has a copy elsewhere or can be recreated. When in doubt, keep a
 Unknown, unreadable, timed out or offline all mean keep.
 The most protective rule wins: in use, unknown, unsaved, secret or database, ask, automatic.
 
+## Projects we do not trust
+
+The scan runs git in every project it finds, and a project's own git settings can name programs for git to run. An unpacked archive can carry such settings; `git clone` does not copy them. So:
+
+- before each git command, the setting names are read. If the project's own settings can run a program (SSH command, credential helper, filter, external diff and the like), no further git command runs there, nothing in it is offered, and the report says so;
+- hooks and the `ext` transport are switched off, and submodules are not entered;
+- names read from disk never break a line in the output, because an agent reads it.
+
+Settings for the whole computer belong to the user and are trusted.
+
 ## Worktrees
 
 A worktree can be offered only if all of these hold:
@@ -29,7 +39,7 @@ Never run: `--force`, `git worktree prune`, `fetch --prune`, `gc`, branch, tag o
 
 | Item | Rule |
 |---|---|
-| Project folders (`node_modules`, `.next`) | ignored by git, nothing tracked inside, no repository or `.env` inside |
+| Project folders (`node_modules`, `.next`) | ignored by git, nothing tracked inside, no repository, `.env` or other disk inside |
 | Tool caches | through the tool's own command; always ask |
 | Conversations | terminal ones only, listed one by one with size and age, always ask; never one that is open; `memory` is never touched. Desktop app sessions are left to the app, because moving the transcript would leave the session without its history |
 | Other apps' data (VM, simulators, no-project sessions) | size only; point to the app's own cleanup |

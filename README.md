@@ -28,6 +28,7 @@ The hard part is telling leftovers from work that exists nowhere else. This skil
 - A worktree with files git ignores that may be unique, such as `.env` or `dist`.
 - Anything open in a running program, or a worktree touched in the last 24 hours.
 - Anything it could not read or check.
+- Anything in a project whose own git settings can run programs. The skill warns you and leaves that project alone.
 
 ### How a cleanup goes
 
